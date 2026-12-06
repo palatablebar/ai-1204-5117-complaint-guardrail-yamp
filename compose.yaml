@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18317:8000"
+    environment:
+      NEWS_AB_HOST: "0.0.0.0"
+      NEWS_AB_PORT: "8000"
+      NEWS_AB_DB_PATH: "/app/runtime/news_ab_sentinel.db"
+      NEWS_AB_POLICY_PATH: "/app/configs/push_mutex_policy.json"
+    restart: unless-stopped
