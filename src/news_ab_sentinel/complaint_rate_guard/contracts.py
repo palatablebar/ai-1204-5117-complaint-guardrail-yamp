@@ -16,11 +16,17 @@ class GuardrailStatus(str, Enum):
     CRITICAL_BREACH = "CRITICAL_BREACH"
     INSUFFICIENT_EXPOSURE = "INSUFFICIENT_EXPOSURE"
     ANOMALOUS_DENOMINATOR = "ANOMALOUS_DENOMINATOR"
+    TRAFFIC_SKEW_SUSPENDED = "TRAFFIC_SKEW_SUSPENDED"
 
 
 @dataclass(frozen=True)
 class ComplaintStreamFrame:
-    """Single time-bucket telemetry frame for a push campaign arm."""
+    """Single time-bucket telemetry frame for a push campaign arm.
+
+    Optional provenance fields (``edition``, ``config_hash``, ``observed_at_ts``) let the
+    guardrail reject telemetry that targets a different campaign version, arrives late, or
+    falls outside the active activity window before it can ever influence a breaker trip.
+    """
 
     campaign_id: str
     window_ts: int
@@ -29,6 +35,9 @@ class ComplaintStreamFrame:
     unsubscribe_count: int
     report_count: int
     annoyance_score: float = 0.0
+    edition: int | None = None
+    config_hash: str | None = None
+    observed_at_ts: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -39,10 +48,16 @@ class ComplaintStreamFrame:
             "unsubscribe_count": self.unsubscribe_count,
             "report_count": self.report_count,
             "annoyance_score": self.annoyance_score,
+            "edition": self.edition,
+            "config_hash": self.config_hash,
+            "observed_at_ts": self.observed_at_ts,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ComplaintStreamFrame":
+        edition = raw.get("edition")
+        config_hash = raw.get("config_hash")
+        observed_at_ts = raw.get("observed_at_ts")
         return cls(
             campaign_id=str(raw["campaign_id"]),
             window_ts=int(raw["window_ts"]),
@@ -51,6 +66,9 @@ class ComplaintStreamFrame:
             unsubscribe_count=int(raw["unsubscribe_count"]),
             report_count=int(raw["report_count"]),
             annoyance_score=float(raw.get("annoyance_score", 0.0)),
+            edition=None if edition is None else int(edition),
+            config_hash=None if config_hash is None else str(config_hash),
+            observed_at_ts=None if observed_at_ts is None else int(observed_at_ts),
         )
 
 
@@ -70,6 +88,8 @@ class GuardrailThresholds:
     dismiss_weight: float = 0.15
     unsubscribe_weight: float = 1.0
     report_weight: float = 2.5
+    max_frame_lateness_seconds: int = 900
+    traffic_skew_z_critical: float = 3.0902
 
     @classmethod
     def from_policy(cls, policy: dict[str, Any]) -> "GuardrailThresholds":
@@ -90,6 +110,8 @@ class GuardrailThresholds:
             dismiss_weight=float(weights.get("dismiss", 0.15)),
             unsubscribe_weight=float(weights.get("unsubscribe", 1.0)),
             report_weight=float(weights.get("report", 2.5)),
+            max_frame_lateness_seconds=int(guard.get("max_frame_lateness_seconds", 900)),
+            traffic_skew_z_critical=float(guard.get("traffic_skew_z_critical", 3.0902)),
         )
 
 
@@ -132,6 +154,11 @@ class ArmGuardrailAssessment:
     wilson_upper_report: float | None
     z_score_vs_baseline: float | None
     annoyance_stats: WelfordStats
+    rate_stats: WelfordStats | None = None
+    rate_standard_error: float | None = None
+    baseline_composite_rate: float | None = None
+    baseline_delivered_count: int = 0
+    baseline_frame_count: int = 0
     breach_reasons: tuple[str, ...] = field(default_factory=tuple)
     quarantined_frames: int = 0
 
@@ -153,7 +180,16 @@ class ArmGuardrailAssessment:
             "z_score_vs_baseline": (
                 None if self.z_score_vs_baseline is None else round(self.z_score_vs_baseline, 6)
             ),
+            "rate_standard_error": (
+                None if self.rate_standard_error is None else round(self.rate_standard_error, 8)
+            ),
+            "baseline_composite_rate": (
+                None if self.baseline_composite_rate is None else round(self.baseline_composite_rate, 6)
+            ),
+            "baseline_delivered_count": self.baseline_delivered_count,
+            "baseline_frame_count": self.baseline_frame_count,
             "annoyance_stats": self.annoyance_stats.to_dict(),
+            "rate_stats": None if self.rate_stats is None else self.rate_stats.to_dict(),
             "breach_reasons": list(self.breach_reasons),
             "quarantined_frames": self.quarantined_frames,
         }
@@ -172,6 +208,12 @@ class ChannelGuardrailReport:
     arms: tuple[ArmGuardrailAssessment, ...]
     tripped_campaigns: tuple[str, ...]
     total_quarantined_frames: int
+    traffic_skew_suspected: bool = False
+    traffic_skew_chi_square: float | None = None
+    traffic_skew_details: tuple[str, ...] = field(default_factory=tuple)
+    kill_switch_suspended: bool = False
+    traffic_skew_annotations: tuple[str, ...] = field(default_factory=tuple)
+    quarantine_annotations: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,5 +225,13 @@ class ChannelGuardrailReport:
             "severity": self.severity,
             "tripped_campaigns": list(self.tripped_campaigns),
             "total_quarantined_frames": self.total_quarantined_frames,
+            "traffic_skew_suspected": self.traffic_skew_suspected,
+            "traffic_skew_chi_square": (
+                None if self.traffic_skew_chi_square is None else round(self.traffic_skew_chi_square, 6)
+            ),
+            "traffic_skew_details": list(self.traffic_skew_details),
+            "kill_switch_suspended": self.kill_switch_suspended,
+            "traffic_skew_annotations": list(self.traffic_skew_annotations),
+            "quarantine_annotations": list(self.quarantine_annotations),
             "arms": [arm.to_dict() for arm in self.arms],
         }

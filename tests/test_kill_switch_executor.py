@@ -181,6 +181,36 @@ class TestKillSwitchExecutor(unittest.TestCase):
         self.assertEqual(outcome.decision.decision_code, "MANUAL_FORCE_TRIP")
         self.assertEqual(outcome.rollback_edition, 2)
 
+    def test_traffic_skew_suspends_automatic_trip_but_force_still_works(self) -> None:
+        """Reach skew annotates and suspends the breaker even for critical-looking complaints."""
+        # Expected 50/50 slots, but delivered reach is grossly skewed toward ctrl.
+        frames = [
+            ComplaintStreamFrame("ctrl", self.start_ts + 300, delivered_count=7800, dismiss_count=90, unsubscribe_count=6, report_count=2),
+            ComplaintStreamFrame("burst_v9", self.start_ts + 300, delivered_count=300, dismiss_count=220, unsubscribe_count=25, report_count=18),
+        ]
+        report, outcome = self.executor.monitor_and_protect(
+            channel_id="flash_sport",
+            frames=frames,
+            window_start_ts=self.start_ts,
+            window_end_ts=self.end_ts,
+            baseline_campaign_id="ctrl",
+            now_ts=self.start_ts + 400,
+        )
+        self.assertTrue(report.traffic_skew_suspected)
+        self.assertTrue(report.kill_switch_suspended)
+        self.assertFalse(report.should_trip_kill_switch)
+        self.assertFalse(outcome.executed)
+        self.assertEqual(outcome.decision.decision_code, "TRAFFIC_SKEW_SUSPENDED")
+        # Experiment edition stays active; nothing was rolled back.
+        self.assertEqual(self.version_ctl.get_current_edition("flash_sport").edition, 1)
+
+        # An operator can still force a trip manually.
+        forced = self.executor.execute_for_report(
+            report, self.start_ts, self.end_ts, force=True
+        )
+        self.assertTrue(forced.executed)
+        self.assertEqual(forced.decision.decision_code, "MANUAL_FORCE_TRIP")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,11 @@
-"""Welford stable variance reducer and zero-exposure-safe complaint rate engine."""
+"""Welford stable variance reducer, zero-exposure-safe complaint rate engine, and
+same-caliber two-sample significance test plus traffic-skew (SRM) detection.
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from .contracts import (
     ArmGuardrailAssessment,
@@ -104,8 +106,17 @@ def safe_ratio_and_wilson_upper(
     return p, upper, None
 
 
+def frame_composite_rate(frame: ComplaintStreamFrame, thresholds: GuardrailThresholds) -> float:
+    """Composite negative complaint rate for one frame, per delivered exposure."""
+    return (
+        thresholds.dismiss_weight * frame.dismiss_count
+        + thresholds.unsubscribe_weight * frame.unsubscribe_count
+        + thresholds.report_weight * frame.report_count
+    ) / float(frame.delivered_count)
+
+
 def validate_stream_frame(frame: ComplaintStreamFrame) -> tuple[bool, str | None]:
-    """Check whether a single telemetry frame is clean or must be quarantined."""
+    """Check whether a single telemetry frame is internally consistent and clean."""
     if not frame.campaign_id or not frame.campaign_id.strip():
         return False, "empty_campaign_id"
     if not math.isfinite(frame.annoyance_score):
@@ -127,20 +138,139 @@ def validate_stream_frame(frame: ComplaintStreamFrame) -> tuple[bool, str | None
     return True, None
 
 
+def validate_frame_provenance(
+    frame: ComplaintStreamFrame,
+    expected_edition: int | None = None,
+    expected_config_hash: str | None = None,
+    known_campaign_ids: set[str] | None = None,
+    activity_start_ts: int | None = None,
+    activity_end_ts: int | None = None,
+    now_ts: int | None = None,
+    max_frame_lateness_seconds: int = 900,
+) -> tuple[bool, str | None]:
+    """Reject telemetry that cannot legitimately trigger a breaker trip.
+
+    A frame is rejected when it explicitly targets a different campaign version,
+    belongs to a campaign absent from the active edition, falls outside the
+    activity window, or arrives later than the allowed lateness grace. Frames
+    lacking optional provenance remain admissible for legacy streams.
+    """
+    if frame.edition is not None and expected_edition is not None:
+        if frame.edition != expected_edition:
+            return False, "frame_edition_mismatch"
+    if frame.config_hash is not None and expected_config_hash is not None:
+        if frame.config_hash != expected_config_hash:
+            return False, "frame_config_hash_mismatch"
+    if known_campaign_ids is not None and frame.campaign_id not in known_campaign_ids:
+        return False, "campaign_not_in_active_edition"
+    if activity_start_ts is not None and frame.window_ts < activity_start_ts:
+        return False, "out_of_activity_window"
+    if activity_end_ts is not None and frame.window_ts >= activity_end_ts:
+        return False, "out_of_activity_window"
+    if frame.observed_at_ts is not None:
+        gap = frame.observed_at_ts - frame.window_ts
+        if gap > max_frame_lateness_seconds:
+            return False, "late_arriving_frame"
+    elif now_ts is not None and 0 < now_ts - frame.window_ts > max_frame_lateness_seconds:
+        return False, "late_arriving_frame"
+    return True, None
+
+
+def two_sample_rate_z(
+    treatment_stats: WelfordStats,
+    baseline_stats: WelfordStats | None,
+) -> tuple[float | None, float | None, float | None]:
+    """Welch two-sample z-test on the *same-caliber* frame-level composite complaint rate.
+
+    Returns (z, standard_error, variance_term). Baseline variance is mandatory; without it
+    the exact significance is withheld rather than approximated by an mismatched
+    (annoyance-noise) standard error.
+    """
+    if baseline_stats is None:
+        return None, None, None
+    if treatment_stats.count < 1 or baseline_stats.count < 1:
+        return None, None, None
+    var_t = treatment_stats.sample_variance
+    var_b = baseline_stats.sample_variance
+    se_sq = var_t / treatment_stats.count + var_b / baseline_stats.count
+    if se_sq <= 1e-18 or not math.isfinite(se_sq):
+        return None, None, None
+    se = math.sqrt(se_sq)
+    z = (treatment_stats.mean - baseline_stats.mean) / se
+    return z, se, se_sq
+
+
+def detect_traffic_skew(
+    delivered_by_arm: Mapping[str, int],
+    expected_shares: Mapping[str, float] | None,
+    z_critical: float = 3.0902,
+) -> tuple[bool, float | None, tuple[str, ...]]:
+    """Pearson chi-square SRM on delivered reach across arms with real exposure.
+
+    Arms with zero delivered reach are excluded from the skew test (they are a
+    zero-exposure signal, not a delivery skew) and the expected shares are
+    renormalized over the arms that actually reached users.
+    """
+    if not expected_shares:
+        return False, None, ()
+    active = {arm: count for arm, count in delivered_by_arm.items() if count > 0}
+    if len(active) < 2:
+        return False, None, ()
+    share_total = sum(
+        float(expected_shares.get(arm, 0.0)) for arm in active if expected_shares.get(arm, 0.0) > 0.0
+    )
+    if share_total <= 0.0:
+        return False, None, ()
+    total_observed = sum(active.values())
+    chi_sq = 0.0
+    details: list[str] = []
+    for arm, count in active.items():
+        share = float(expected_shares.get(arm, 0.0))
+        if share <= 0.0:
+            continue
+        expected = total_observed * (share / share_total)
+        chi_sq += ((count - expected) ** 2) / expected
+        if expected > 0.0 and abs(count - expected) / expected >= 0.25:
+            details.append(
+                f"reach_skew[{arm}]:observed={count},expected={expected:.0f}"
+            )
+    df = max(1, len(active) - 1)
+    critical = df * (
+        (1.0 - 2.0 / (9.0 * df) + z_critical * math.sqrt(2.0 / (9.0 * df))) ** 3
+    )
+    return chi_sq > critical, chi_sq, tuple(details)
+
+
 def evaluate_arm_guardrail(
     campaign_id: str,
     frames: Sequence[ComplaintStreamFrame],
     thresholds: GuardrailThresholds,
     baseline_composite_rate: float | None = None,
+    baseline_rate_stats: WelfordStats | None = None,
+    baseline_delivered_count: int | None = None,
+    expected_edition: int | None = None,
+    expected_config_hash: str | None = None,
+    known_campaign_ids: set[str] | None = None,
+    activity_start_ts: int | None = None,
+    activity_end_ts: int | None = None,
+    now_ts: int | None = None,
+    max_frame_lateness_seconds: int | None = None,
 ) -> ArmGuardrailAssessment:
-    """Evaluate all frames of one push campaign arm with zero-exposure protection and Welford stats."""
+    """Evaluate all frames of one push campaign arm with strict inclusion, zero-exposure
+    protection, and a same-caliber two-sample significance test against the baseline."""
+    lateness = (
+        thresholds.max_frame_lateness_seconds
+        if max_frame_lateness_seconds is None
+        else max_frame_lateness_seconds
+    )
     total_delivered = 0
     total_dismiss = 0
     total_unsub = 0
     total_report = 0
     quarantined = 0
     anomaly_reasons: list[str] = []
-    welford = WelfordAccumulator()
+    annoyance_acc = WelfordAccumulator()
+    rate_acc = WelfordAccumulator()
 
     for frame in frames:
         ok, err_tag = validate_stream_frame(frame)
@@ -149,20 +279,33 @@ def evaluate_arm_guardrail(
             if err_tag and err_tag not in anomaly_reasons:
                 anomaly_reasons.append(err_tag)
             continue
+        proven, prov_tag = validate_frame_provenance(
+            frame=frame,
+            expected_edition=expected_edition,
+            expected_config_hash=expected_config_hash,
+            known_campaign_ids=known_campaign_ids,
+            activity_start_ts=activity_start_ts,
+            activity_end_ts=activity_end_ts,
+            now_ts=now_ts,
+            max_frame_lateness_seconds=lateness,
+        )
+        if not proven:
+            quarantined += 1
+            if prov_tag and prov_tag not in anomaly_reasons:
+                anomaly_reasons.append(prov_tag)
+            continue
         total_delivered += frame.delivered_count
         total_dismiss += frame.dismiss_count
         total_unsub += frame.unsubscribe_count
         total_report += frame.report_count
         if frame.delivered_count > 0:
-            frame_composite = (
-                thresholds.dismiss_weight * frame.dismiss_count
-                + thresholds.unsubscribe_weight * frame.unsubscribe_count
-                + thresholds.report_weight * frame.report_count
-            ) / float(frame.delivered_count)
-            sample_val = frame.annoyance_score if frame.annoyance_score > 0.0 else frame_composite
-            welford.update(sample_val)
+            frame_comp = frame_composite_rate(frame, thresholds)
+            rate_acc.update(frame_comp)
+            sample_val = frame.annoyance_score if frame.annoyance_score > 0.0 else frame_comp
+            annoyance_acc.update(sample_val)
 
-    stats = welford.finalize()
+    stats = annoyance_acc.finalize()
+    rate_stats = rate_acc.finalize()
 
     if total_delivered == 0:
         if quarantined > 0:
@@ -180,8 +323,12 @@ def evaluate_arm_guardrail(
                 wilson_upper_report=None,
                 z_score_vs_baseline=None,
                 annoyance_stats=stats,
+                rate_stats=rate_stats,
                 breach_reasons=tuple(anomaly_reasons),
                 quarantined_frames=quarantined,
+                baseline_composite_rate=baseline_composite_rate,
+                baseline_delivered_count=baseline_delivered_count or 0,
+                baseline_frame_count=0 if baseline_rate_stats is None else baseline_rate_stats.count,
             )
         return ArmGuardrailAssessment(
             campaign_id=campaign_id,
@@ -197,8 +344,12 @@ def evaluate_arm_guardrail(
             wilson_upper_report=None,
             z_score_vs_baseline=None,
             annoyance_stats=stats,
+            rate_stats=rate_stats,
             breach_reasons=("zero_exposure_denominator",),
             quarantined_frames=quarantined,
+            baseline_composite_rate=baseline_composite_rate,
+            baseline_delivered_count=baseline_delivered_count or 0,
+            baseline_frame_count=0 if baseline_rate_stats is None else baseline_rate_stats.count,
         )
 
     dismiss_rate, _, d_err = safe_ratio_and_wilson_upper(total_dismiss, total_delivered, thresholds.wilson_z)
@@ -221,8 +372,12 @@ def evaluate_arm_guardrail(
             wilson_upper_report=wilson_upper_report,
             z_score_vs_baseline=None,
             annoyance_stats=stats,
+            rate_stats=rate_stats,
             breach_reasons=tuple(r for r in (d_err, u_err, r_err) if r),
             quarantined_frames=quarantined,
+            baseline_composite_rate=baseline_composite_rate,
+            baseline_delivered_count=baseline_delivered_count or 0,
+            baseline_frame_count=0 if baseline_rate_stats is None else baseline_rate_stats.count,
         )
 
     composite_rate = (
@@ -231,9 +386,9 @@ def evaluate_arm_guardrail(
         + thresholds.report_weight * report_rate
     )
 
-    z_score: float | None = None
-    if baseline_composite_rate is not None and stats.std_error > 1e-12:
-        z_score = (composite_rate - baseline_composite_rate) / stats.std_error
+    # Same-caliber two-sample test: complaint-rate metric vs complaint-rate metric,
+    # pooling treatment and baseline frame-level variance. Never the annoyance SE.
+    z_score, z_se, _ = two_sample_rate_z(rate_stats, baseline_rate_stats)
 
     if total_delivered < thresholds.min_exposure:
         return ArmGuardrailAssessment(
@@ -249,9 +404,14 @@ def evaluate_arm_guardrail(
             composite_rate=composite_rate,
             wilson_upper_report=wilson_upper_report,
             z_score_vs_baseline=z_score,
+            rate_standard_error=z_se,
             annoyance_stats=stats,
+            rate_stats=rate_stats,
             breach_reasons=(f"below_min_exposure:{total_delivered}<{thresholds.min_exposure}",),
             quarantined_frames=quarantined,
+            baseline_composite_rate=baseline_composite_rate,
+            baseline_delivered_count=baseline_delivered_count or 0,
+            baseline_frame_count=0 if baseline_rate_stats is None else baseline_rate_stats.count,
         )
 
     breach_reasons: list[str] = []
@@ -278,6 +438,10 @@ def evaluate_arm_guardrail(
         )
     if z_score is not None and z_score > thresholds.max_z_score_breach:
         breach_reasons.append(f"z_score_spike:{z_score:.2f}>{thresholds.max_z_score_breach:.2f}")
+
+    # When the same-caliber two-sample variance cannot be estimated (e.g. a single baseline
+    # frame), the significance gate is deliberately withheld rather than approximated with
+    # the mismatched annoyance standard error. It is not itself a breach.
 
     if is_critical:
         status = GuardrailStatus.CRITICAL_BREACH
@@ -306,7 +470,12 @@ def evaluate_arm_guardrail(
         composite_rate=composite_rate,
         wilson_upper_report=wilson_upper_report,
         z_score_vs_baseline=z_score,
+        rate_standard_error=z_se,
         annoyance_stats=stats,
+        rate_stats=rate_stats,
         breach_reasons=tuple(breach_reasons),
         quarantined_frames=quarantined,
+        baseline_composite_rate=baseline_composite_rate,
+        baseline_delivered_count=baseline_delivered_count or 0,
+        baseline_frame_count=0 if baseline_rate_stats is None else baseline_rate_stats.count,
     )

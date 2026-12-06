@@ -55,6 +55,21 @@ def evaluate_circuit_breaker(
             reason=f"Channel edition {active_edition.edition} is already on fallback strategy",
         )
 
+    # Delivery reach is skewed: complaint rates are distorted by the traffic split itself,
+    # so automatic tripping is held (annotations are carried on the guardrail report).
+    if not force and (guardrail_report.traffic_skew_suspected or guardrail_report.kill_switch_suspended):
+        return KillSwitchDecision(
+            channel_id=channel_id,
+            should_trip=False,
+            decision_code="TRAFFIC_SKEW_SUSPENDED",
+            severity="DATA_ALERT",
+            reason=(
+                "Delivered reach skew (SRM) distorts complaint metrics; kill switch suspended "
+                "pending delivery rebalancing"
+            ),
+            tripped_campaigns=guardrail_report.tripped_campaigns,
+        )
+
     if force:
         return KillSwitchDecision(
             channel_id=channel_id,

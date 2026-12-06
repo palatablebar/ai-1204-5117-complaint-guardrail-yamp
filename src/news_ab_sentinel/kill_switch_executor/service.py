@@ -114,6 +114,7 @@ class KillSwitchExecutorService:
             edition_record=current_edition,
             frames=frames,
             baseline_campaign_id=baseline_campaign_id,
+            now_ts=now_ts,
         )
         outcome = self.execute_for_report(
             guardrail_report=report,

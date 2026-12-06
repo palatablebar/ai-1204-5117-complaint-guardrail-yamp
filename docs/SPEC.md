@@ -16,9 +16,12 @@
 - `audit_snapshots`：持久化 M7 核验台账，记录零重叠校验结果与槽位守恒结论。
 
 ### 1.3 护栏与 CUPED 统计语义
-- 负向投诉护栏状态枚举：`HEALTHY` / `WARNING` / `BREACHED` / `CRITICAL_BREACH` / `INSUFFICIENT_EXPOSURE` / `ANOMALOUS_DENOMINATOR`。
+- 负向投诉护栏状态枚举：`HEALTHY` / `WARNING` / `BREACHED` / `CRITICAL_BREACH` / `INSUFFICIENT_EXPOSURE` / `ANOMALOUS_DENOMINATOR` / `TRAFFIC_SKEW_SUSPENDED`。
 - 零曝光（`delivered_count == 0`）绝不折算为 `0.0` 健康率，统一输出 `None` 并归类为 `INSUFFICIENT_EXPOSURE`。
 - 综合负向投诉率定义：`0.15 * dismiss_rate + 1.0 * unsubscribe_rate + 2.5 * report_rate`。
+- **同口径双样本显著性**：投诉率超限显著性检验必须对齐双样本方差口径，即 `z = (mean_rate_treat - mean_rate_base) / sqrt(var_treat/n_treat + var_base/n_base)`，其中方差均取自**逐帧综合投诉率**的 Welford 样本方差；严禁以逐帧厌烦度得分的标准误直除投诉率差（异口径混用）。基线率方差缺失时不出具 z 值，也不回退异口径标准误。
+- **入组严筛与帧级隔离**：携带 `edition` / `config_hash` 的帧必须与当前 WAL 版本一致；不属于当前版本的活动臂（`campaign_not_in_active_edition`）、`window_ts` 越出活动窗（`out_of_activity_window`）、晚到超过 `max_frame_lateness_seconds`（`late_arriving_frame`）的投诉帧一律隔离，绝不触发熔断。
+- **触达偏斜联动**：对实际有曝光的臂按槽位权重做 Pearson 卡方 SRM 检验；一旦触达分流偏斜（`traffic_skew_suspected`），标注 `traffic_skew_annotations` 并置 `kill_switch_suspended=true`，整体状态为 `TRAFFIC_SKEW_SUSPENDED`，暂缓熔断（M6 返回 `TRAFFIC_SKEW_SUSPENDED` 决策码）。
 - CUPED 调整量：`Y_cuped = Y - theta * (X - mean(X))`，其中 `theta = Cov(Y, X) / Var(X)` 在对照与实验组合样本上按双变量 Welford 递推求得；任意 `covariate_window_end_ts > experiment_start_ts` 或 `covariate_window_end_ts > outcome_window_start_ts` 的样本视为未来特征穿越并被拦截。
 
 ## 2. 模块依赖拓扑（严格 DAG）

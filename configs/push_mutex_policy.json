@@ -14,6 +14,8 @@
     "max_composite_complaint_rate": 0.025,
     "max_z_score_breach": 2.58,
     "wilson_z": 1.96,
+    "max_frame_lateness_seconds": 900,
+    "traffic_skew_z_critical": 3.0902,
     "composite_weights": {
       "dismiss": 0.15,
       "unsubscribe": 1.0,

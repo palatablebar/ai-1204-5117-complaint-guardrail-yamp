@@ -119,6 +119,135 @@ class TestComplaintRateGuard(unittest.TestCase):
         self.assertFalse(report.should_trip_kill_switch)
         self.assertIsNotNone(report.arms[0].report_rate)
 
+    def test_z_score_is_same_caliber_two_sample_rate_not_annoyance_se(self) -> None:
+        """Breach z-score must use pooled frame-level *complaint-rate* variance, not annoyance SE.
+
+        The annoyance SE is inflated here; a naive rate/annoyance-SE ratio would be ~3x too
+        small. The correct same-caliber z must reconcile exactly to the Welch two-sample
+        formula over the frame composite rates.
+        """
+        frames = [
+            ComplaintStreamFrame("ctrl", 1000, delivered_count=2000, dismiss_count=100, unsubscribe_count=8, report_count=2, annoyance_score=0.014),
+            ComplaintStreamFrame("ctrl", 1300, delivered_count=2100, dismiss_count=110, unsubscribe_count=9, report_count=3, annoyance_score=0.015),
+            ComplaintStreamFrame("bad", 1000, delivered_count=2000, dismiss_count=300, unsubscribe_count=30, report_count=18, annoyance_score=0.09),
+            ComplaintStreamFrame("bad", 1300, delivered_count=2100, dismiss_count=320, unsubscribe_count=32, report_count=20, annoyance_score=0.11),
+        ]
+        report = self.guard.evaluate_channel_stream(
+            "flash_ch", 1, "d" * 64, frames, baseline_campaign_id="ctrl"
+        )
+        bad = next(arm for arm in report.arms if arm.campaign_id == "bad")
+        ctrl = next(arm for arm in report.arms if arm.campaign_id == "ctrl")
+
+        # Annoyance SE (per-frame score mean) is deliberate mismatched caliber and must NOT be used.
+        self.assertGreater(bad.annoyance_stats.std_error, 0.0)
+        naive_ratio = (bad.composite_rate - ctrl.composite_rate) / bad.annoyance_stats.std_error
+        # The mismatched ratio is dramatically off; using it would badly understate significance.
+        self.assertGreater(bad.z_score_vs_baseline / naive_ratio, 2.0)
+
+        # Recompute the exact Welch two-sample z over frame composite rates.
+        def frame_rates(arm_frames):
+            return [
+                (
+                    self.thresholds.dismiss_weight * f.dismiss_count
+                    + self.thresholds.unsubscribe_weight * f.unsubscribe_count
+                    + self.thresholds.report_weight * f.report_count
+                )
+                / float(f.delivered_count)
+                for f in arm_frames
+            ]
+
+        def mean_var(values):
+            m = sum(values) / len(values)
+            v = sum((x - m) ** 2 for x in values) / (len(values) - 1)
+            return m, v
+
+        bad_m, bad_v = mean_var(frame_rates([f for f in frames if f.campaign_id == "bad"]))
+        ctrl_m, ctrl_v = mean_var(frame_rates([f for f in frames if f.campaign_id == "ctrl"]))
+        se = math.sqrt(bad_v / 2 + ctrl_v / 2)
+        expected_z = (bad_m - ctrl_m) / se
+        self.assertAlmostEqual(bad.z_score_vs_baseline, expected_z, places=9)
+        self.assertAlmostEqual(bad.rate_standard_error, se, places=9)
+
+    def test_out_of_edition_out_of_window_and_late_frames_cannot_trip(self) -> None:
+        """Rogue telemetry (wrong edition/hash, unknown campaign, out-of-window, late) never trips."""
+        base = dict(delivered_count=2000, dismiss_count=520, unsubscribe_count=60, report_count=40)
+        frames = [
+            # Belongs to a *different* campaign version.
+            ComplaintStreamFrame("bad", 1100, edition=2, config_hash="x" * 64, **base),
+            # Not part of the current active edition at all.
+            ComplaintStreamFrame("rogue_campaign", 1100, **base),
+            # Falls outside the activity window.
+            ComplaintStreamFrame("bad", 900, **base),
+            ComplaintStreamFrame("bad", 5100, **base),
+            # Arrived too late to act on.
+            ComplaintStreamFrame("bad", 1100, observed_at_ts=1100 + 5000, **base),
+        ]
+        report = self.guard.evaluate_channel_stream(
+            "flash_ch", 1, "a" * 64, frames,
+            expected_delivery_shares={"bad": 1.0},
+            known_campaign_ids={"bad"},
+            activity_start_ts=1000,
+            activity_end_ts=5000,
+            now_ts=1100,
+        )
+        self.assertEqual(report.total_quarantined_frames, 5)
+        self.assertFalse(report.should_trip_kill_switch)
+        # Frames for the active "bad" campaign were stripped before exposure was counted.
+        self.assertEqual(report.arms, ())
+        self.assertIn("frame_edition_mismatch", report.quarantine_annotations)
+        self.assertIn("campaign_not_in_active_edition", report.quarantine_annotations)
+        self.assertIn("late_arriving_frame", report.quarantine_annotations)
+
+    def test_late_but_clean_frame_within_grace_still_counts(self) -> None:
+        """A frame within the lateness grace and inside the window still contributes."""
+        frames = [
+            ComplaintStreamFrame("bad", 1100, observed_at_ts=1100 + 300, **dict(
+                delivered_count=2000, dismiss_count=520, unsubscribe_count=60, report_count=40
+            )),
+        ]
+        report = self.guard.evaluate_channel_stream(
+            "flash_ch", 1, "a" * 64, frames, now_ts=1100,
+            expected_delivery_shares={"bad": 1.0}, known_campaign_ids={"bad"},
+            activity_start_ts=1000, activity_end_ts=5000,
+        )
+        self.assertEqual(report.total_quarantined_frames, 0)
+        self.assertTrue(report.should_trip_kill_switch)
+        self.assertEqual(report.overall_status, GuardrailStatus.CRITICAL_BREACH)
+
+    def test_traffic_skew_suspends_and_annotates_kill_switch(self) -> None:
+        """When delivered reach is SRM-skewed, guardrail annotates and must not auto-trip."""
+        frames = [
+            # Baseline expected 20% of reach but delivered far more; bad arm expected 80%.
+            ComplaintStreamFrame("ctrl", 1000, delivered_count=8000, dismiss_count=100, unsubscribe_count=8, report_count=2),
+            ComplaintStreamFrame("bad", 1000, delivered_count=500, dismiss_count=260, unsubscribe_count=30, report_count=20),
+        ]
+        report = self.guard.evaluate_channel_stream(
+            "flash_ch", 1, "a" * 64, frames,
+            baseline_campaign_id="ctrl",
+            expected_delivery_shares={"ctrl": 0.2, "bad": 0.8},
+        )
+        self.assertTrue(report.traffic_skew_suspected)
+        self.assertTrue(report.kill_switch_suspended)
+        self.assertFalse(report.should_trip_kill_switch)
+        self.assertEqual(report.overall_status, GuardrailStatus.TRAFFIC_SKEW_SUSPENDED)
+        self.assertTrue(any("reach_skew" in note for note in report.traffic_skew_annotations))
+        self.assertTrue(any("traffic_skew_suspended" in note for note in report.traffic_skew_annotations))
+
+    def test_balanced_reach_does_not_suspend(self) -> None:
+        """Balanced delivery reach keeps the breaker armed for a genuine critical breach."""
+        frames = [
+            ComplaintStreamFrame("ctrl", 1000, delivered_count=2000, dismiss_count=100, unsubscribe_count=8, report_count=2),
+            ComplaintStreamFrame("bad", 1000, delivered_count=2000, dismiss_count=520, unsubscribe_count=60, report_count=40),
+        ]
+        report = self.guard.evaluate_channel_stream(
+            "flash_ch", 2, "a" * 64, frames,
+            baseline_campaign_id="ctrl",
+            expected_delivery_shares={"ctrl": 0.5, "bad": 0.5},
+        )
+        self.assertFalse(report.traffic_skew_suspected)
+        self.assertFalse(report.kill_switch_suspended)
+        self.assertTrue(report.should_trip_kill_switch)
+
 
 if __name__ == "__main__":
     unittest.main()
